@@ -10,6 +10,8 @@
   const SCHEDULE_SEND_WAIT_MS = 60000;
   const POLL_MS = 100;
   const SCAN_DEBOUNCE_MS = 200;
+  // Gmail removes the compose window before the "Scheduled for …" snackbar is painted.
+  const COMPOSE_CLOSE_GRACE_MS = 2000;
   // How long a compose window opened right after Cancel send counts as the target.
   const ARMED_WINDOW_MS = 15000;
   // Gmail wraps the banner in many anonymous divs, so the button can sit well above the text node.
@@ -478,26 +480,63 @@
   }
 
   /**
-   * Gmail's "Scheduled for …" snackbar. The folder name "Scheduled" and the
-   * thread banner "Send scheduled for …" are not this confirmation.
+   * Gmail's confirmation after a schedule is accepted.
+   * The snackbar reads "Scheduled for …" or "Send scheduled for …" and offers Undo.
+   * The thread banner uses the same sentence but sits beside Cancel send, and the
+   * Scheduled folder label is the single word "Scheduled". Neither is a confirmation.
    */
   function looksLikeScheduleConfirmation(text) {
-    if (!text || text.length > 180) return false;
-    if (/^send scheduled\b/i.test(text)) return false;
-    return /^scheduled\b/i.test(text) || /message scheduled/i.test(text);
+    if (!text || text.length > 220) return false;
+    if (/\bcancel send\b/i.test(text)) return false;
+    if (/^scheduled$/i.test(text)) return false;
+    if (/message scheduled/i.test(text)) return true;
+    if (!/\bscheduled for\b/i.test(text)) return false;
+    if (/^send scheduled\b/i.test(text)) return /\bundo\b/i.test(text);
+    return true;
   }
 
   function emailWasScheduled() {
     const nodes = document.querySelectorAll('[role="alert"], [role="status"], [aria-live]');
     for (const el of nodes) {
-      if (isVisible(el) && looksLikeScheduleConfirmation(visibleText(el))) return true;
+      if (!isVisible(el)) continue;
+      const text = visibleText(el);
+      if (looksLikeScheduleConfirmation(text)) return true;
+      if (text.length <= 220) continue;
+      for (const child of el.children) {
+        if (looksLikeScheduleConfirmation(visibleText(child))) return true;
+      }
     }
-    // The snackbar pairs "Scheduled for …" with an Undo control.
-    const undo = document.querySelector('[aria-label="Undo"], [data-tooltip="Undo"]');
-    if (undo && isVisible(undo)) {
+
+    // Undo is a role="link" in the snackbar, not always an aria-label.
+    const undoControls = document.querySelectorAll(
+      '[aria-label="Undo"], [data-tooltip="Undo"], [role="link"]'
+    );
+    for (const undo of undoControls) {
+      if (!isVisible(undo)) continue;
+      const label = normalizeText(
+        undo.getAttribute('aria-label') || undo.getAttribute('data-tooltip') || undo.textContent || ''
+      );
+      if (!/^undo$/i.test(label)) continue;
       let parent = undo.parentElement;
-      for (let depth = 0; parent && depth < 4; depth += 1, parent = parent.parentElement) {
-        if (looksLikeScheduleConfirmation(visibleText(parent))) return true;
+      for (let depth = 0; parent && depth < 6; depth += 1, parent = parent.parentElement) {
+        const text = normalizeText(parent.textContent || '');
+        if (text.length > 220) continue;
+        if (looksLikeScheduleConfirmation(text)) return true;
+      }
+    }
+    return false;
+  }
+
+  /** The open thread shows "Send scheduled for …" again once Gmail has accepted the time. */
+  function pendingBannerIsBack(pending) {
+    if (!pending) return false;
+    for (const { cancel, sentence } of findBanners()) {
+      if (!isVisible(cancel)) continue;
+      try {
+        const parsed = parseBanner(sentence);
+        if (parsed.dateText === pending.dateText && parsed.timeText === pending.timeText) return true;
+      } catch (err) {
+        // A different banner shape is not this confirmation.
       }
     }
     return false;
@@ -506,6 +545,8 @@
   /**
    * Poll until predicate is truthy, the message is scheduled, or the compose
    * window closes. A scheduled confirmation ends the wait immediately.
+   * Boolean true still counts after the compose node is gone, so the final
+   * "dialog closed" check can succeed when Gmail removes the window with it.
    */
   function waitForStep(predicate, timeoutMs, root) {
     return new Promise((resolve, reject) => {
@@ -513,28 +554,31 @@
       let composeClosedAt = 0;
       const tick = () => {
         let found = null;
+        let rootGone = false;
         try {
           if (emailWasScheduled()) {
             resolve({ scheduled: true });
             return;
           }
-          if (root && !root.isConnected) {
+          rootGone = Boolean(root && !root.isConnected);
+          if (rootGone) {
             if (!composeClosedAt) composeClosedAt = Date.now();
-            // The snackbar is often painted just after the compose window is removed.
-            if (Date.now() - composeClosedAt >= 800) {
-              resolve({ composeClosed: true });
-              return;
-            }
           } else {
             composeClosedAt = 0;
-            found = predicate();
           }
+          found = predicate();
+          // A leftover menu row is not usable once this compose node is gone.
+          if (found && rootGone && found !== true) found = null;
         } catch (err) {
           reject(err);
           return;
         }
         if (found) {
           resolve(found);
+          return;
+        }
+        if (rootGone && Date.now() - composeClosedAt >= COMPOSE_CLOSE_GRACE_MS) {
+          resolve({ composeClosed: true });
           return;
         }
         if (Date.now() - start >= timeoutMs) {
@@ -680,14 +724,19 @@
     }
 
     const stop = { stop: true };
-    const step = async (predicate, timeoutMs) => {
+    const step = async (predicate, timeoutMs, { doneIfComposeCloses = false } = {}) => {
       const result = await waitForStep(predicate, timeoutMs, root);
       if (result && result.scheduled) {
         await finishScheduled(btn, root);
         return stop;
       }
       if (result && result.composeClosed) {
-        if (emailWasScheduled()) {
+        // Closing the draft early keeps the saved time. Closing it after Gmail
+        // has accepted Schedule send, or after the thread banner returns, does not.
+        const finished = emailWasScheduled()
+          || pendingBannerIsBack(pending)
+          || (doneIfComposeCloses && !pickerIsOpen());
+        if (finished) {
           await finishScheduled(btn, root);
           return stop;
         }
@@ -751,7 +800,7 @@
       log('Clicking Schedule send confirm', confirm);
       clickElement(confirm);
 
-      const closed = await step(() => !pickerIsOpen(), WAIT_TIMEOUT_MS);
+      const closed = await step(() => !pickerIsOpen(), WAIT_TIMEOUT_MS, { doneIfComposeCloses: true });
       if (closed === stop) return;
       log('Date/time dialog closed');
 
