@@ -1,0 +1,42 @@
+/* Compact control placed beside Gmail's "Cancel send" button. */
+.grh-edit-btn {
+  margin-left: 8px;
+  padding: 4px 10px;
+  border: 1px solid #1a73e8;
+  border-radius: 4px;
+  background: #fff;
+  color: #1a73e8;
+  font: 500 13px/1.2 "Google Sans", Roboto, Arial, sans-serif;
+  cursor: pointer;
+  vertical-align: middle;
+  flex: 0 0 auto;
+}
+
+.grh-edit-btn:hover {
+  background: #e8f0fe;
+}
+
+/* Prominent toolbar action, placed immediately before Send. */
+.grh-reschedule-btn {
+  margin-right: 8px;
+  padding: 8px 16px;
+  border: none;
+  border-radius: 4px;
+  background: #188038;
+  color: #fff;
+  font: 500 14px/1.2 "Google Sans", Roboto, Arial, sans-serif;
+  cursor: pointer;
+  align-self: center;
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.grh-reschedule-btn:hover {
+  background: #137333;
+}
+
+.grh-edit-btn:disabled,
+.grh-reschedule-btn:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}

@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "Gmail Reschedule Helper",
+  "version": "1.0.0",
+  "description": "Edit a scheduled Gmail message without losing its original send time.",
+  "permissions": ["storage"],
+  "content_scripts": [
+    {
+      "matches": ["https://mail.google.com/*"],
+      "js": ["content.js"],
+      "css": ["styles.css"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}
