@@ -16,9 +16,9 @@
   background: #e8f0fe;
 }
 
-/* Prominent toolbar action, placed immediately before Send. */
+/* Prominent toolbar action, placed to the right of the Send split button. */
 .grh-reschedule-btn {
-  margin-right: 8px;
+  margin-left: 8px;
   padding: 8px 16px;
   border: none;
   border-radius: 4px;

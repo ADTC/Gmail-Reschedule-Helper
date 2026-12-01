@@ -6,6 +6,8 @@
   const STORAGE_KEY = 'pendingReschedule';
   const CLICK_PAUSE_MS = 300;
   const WAIT_TIMEOUT_MS = 5000;
+  // Time allowed for a manual click on the Schedule send row if the scripted press does not land.
+  const SCHEDULE_SEND_WAIT_MS = 60000;
   const POLL_MS = 100;
   const SCAN_DEBOUNCE_MS = 200;
   // How long a compose window opened right after Cancel send counts as the target.
@@ -37,34 +39,6 @@
   }
 
   const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-  /**
-   * Poll until predicate returns a truthy value, or reject when timeoutMs elapses.
-   */
-  function waitForElement(predicate, timeoutMs = WAIT_TIMEOUT_MS) {
-    return new Promise((resolve, reject) => {
-      const start = Date.now();
-      const tick = () => {
-        let found = null;
-        try {
-          found = predicate();
-        } catch (err) {
-          reject(err);
-          return;
-        }
-        if (found) {
-          resolve(found);
-          return;
-        }
-        if (Date.now() - start >= timeoutMs) {
-          reject(new Error(`Timed out after ${timeoutMs}ms`));
-          return;
-        }
-        setTimeout(tick, POLL_MS);
-      };
-      tick();
-    });
-  }
 
   function normalizeText(text) {
     return String(text || '')
@@ -497,8 +471,80 @@
     return Boolean(findPicker());
   }
 
-  function rescheduleLabel(pending) {
-    return `Reschedule: ${pending.dateText}, ${pending.timeText}`;
+  function scheduleTooltip(pending) {
+    return `${pending.dateText}, ${pending.timeText}`;
+  }
+
+  /**
+   * Gmail's "Scheduled for …" snackbar. The folder name "Scheduled" and the
+   * thread banner "Send scheduled for …" are not this confirmation.
+   */
+  function looksLikeScheduleConfirmation(text) {
+    if (!text || text.length > 180) return false;
+    if (/^send scheduled\b/i.test(text)) return false;
+    return /^scheduled\b/i.test(text) || /message scheduled/i.test(text);
+  }
+
+  function emailWasScheduled() {
+    const nodes = document.querySelectorAll('[role="alert"], [role="status"], [aria-live]');
+    for (const el of nodes) {
+      if (isVisible(el) && looksLikeScheduleConfirmation(visibleText(el))) return true;
+    }
+    // The snackbar pairs "Scheduled for …" with an Undo control.
+    const undo = document.querySelector('[aria-label="Undo"], [data-tooltip="Undo"]');
+    if (undo && isVisible(undo)) {
+      let parent = undo.parentElement;
+      for (let depth = 0; parent && depth < 4; depth += 1, parent = parent.parentElement) {
+        if (looksLikeScheduleConfirmation(visibleText(parent))) return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Poll until predicate is truthy, the message is scheduled, or the compose
+   * window closes. A scheduled confirmation ends the wait immediately.
+   */
+  function waitForStep(predicate, timeoutMs, root) {
+    return new Promise((resolve, reject) => {
+      const start = Date.now();
+      let composeClosedAt = 0;
+      const tick = () => {
+        let found = null;
+        try {
+          if (emailWasScheduled()) {
+            resolve({ scheduled: true });
+            return;
+          }
+          if (root && !root.isConnected) {
+            if (!composeClosedAt) composeClosedAt = Date.now();
+            // The snackbar is often painted just after the compose window is removed.
+            if (Date.now() - composeClosedAt >= 800) {
+              resolve({ composeClosed: true });
+              return;
+            }
+          } else {
+            composeClosedAt = 0;
+            found = predicate();
+          }
+        } catch (err) {
+          reject(err);
+          return;
+        }
+        if (found) {
+          resolve(found);
+          return;
+        }
+        if (Date.now() - start >= timeoutMs) {
+          const error = new Error(`Timed out after ${timeoutMs}ms`);
+          error.timedOut = true;
+          reject(error);
+          return;
+        }
+        setTimeout(tick, POLL_MS);
+      };
+      tick();
+    });
   }
 
   function subjectsMatch(saved, current) {
@@ -589,6 +635,39 @@
     for (const { cancel, sentence } of findBanners()) injectEditButton(cancel, sentence);
   }
 
+  async function finishScheduled(btn, root) {
+    log('Message scheduled. Stopping. Cleared saved time.');
+    await storageClear();
+    clearArmed();
+    if (btn.isConnected) btn.remove();
+    if (root.isConnected) delete root.dataset.grhCompose;
+  }
+
+  /** Place the button after the Send split control (Send + the arrow). */
+  function placeRescheduleButton(btn, root, sendBtn) {
+    const more = findMoreSendOptions(root);
+    let anchor = sendBtn;
+    if (more && sendBtn) {
+      let node = more.parentElement;
+      while (node && node !== root && node !== document.body) {
+        if (node.contains(sendBtn)) {
+          anchor = node;
+          break;
+        }
+        node = node.parentElement;
+      }
+      if (anchor === sendBtn) anchor = more;
+    }
+    anchor.insertAdjacentElement('afterend', btn);
+  }
+
+  function applyRescheduleLabel(btn, pending) {
+    const when = scheduleTooltip(pending);
+    btn.textContent = 'Reschedule';
+    btn.title = when;
+    btn.setAttribute('aria-label', `Reschedule: ${when}`);
+  }
+
   async function runReschedule(btn, root) {
     btn.disabled = true;
     const pending = await storageGet();
@@ -598,6 +677,25 @@
       return;
     }
 
+    const stop = { stop: true };
+    const step = async (predicate, timeoutMs) => {
+      const result = await waitForStep(predicate, timeoutMs, root);
+      if (result && result.scheduled) {
+        await finishScheduled(btn, root);
+        return stop;
+      }
+      if (result && result.composeClosed) {
+        if (emailWasScheduled()) {
+          await finishScheduled(btn, root);
+          return stop;
+        }
+        warn('Compose closed before scheduling finished. Saved time was kept.');
+        if (btn.isConnected) btn.disabled = false;
+        return stop;
+      }
+      return result;
+    };
+
     log('Reschedule started', pending.dateText, pending.timeText);
     try {
       const more = findMoreSendOptions(root);
@@ -606,46 +704,59 @@
       clickElement(more);
       await delay(CLICK_PAUSE_MS);
 
-      const scheduleItem = await waitForElement(
-        () => findVisibleControl('Schedule send', ['menuitem', 'button'])
+      const scheduleItem = await step(
+        () => findVisibleControl('Schedule send', ['menuitem', 'button']),
+        WAIT_TIMEOUT_MS
       );
+      if (scheduleItem === stop) return;
       log('Clicking Schedule send menu item', scheduleItem);
       clickElement(scheduleItem);
       await delay(CLICK_PAUSE_MS);
 
-      const pickItem = await waitForElement(
-        () => findVisibleControl('Pick date & time', ['menuitem', 'button'])
-      );
+      let pickItem;
+      try {
+        pickItem = await step(
+          () => findVisibleControl('Pick date & time', ['menuitem', 'button']),
+          SCHEDULE_SEND_WAIT_MS
+        );
+      } catch (err) {
+        if (err.timedOut) {
+          warn('Schedule send did not open after 60s. Saved time was kept.');
+          if (btn.isConnected) btn.disabled = false;
+          return;
+        }
+        throw err;
+      }
+      if (pickItem === stop) return;
       log('Clicking Pick date & time', pickItem);
       clickElement(pickItem);
       await delay(CLICK_PAUSE_MS);
 
-      const picker = await waitForElement(() => findPicker());
+      const picker = await step(() => findPicker(), WAIT_TIMEOUT_MS);
+      if (picker === stop) return;
       log('Date/time dialog found', picker.dialog);
 
       commitInput(picker.dateInput, pending.dateText);
       commitInput(picker.timeInput, pending.timeText, { enter: true });
       await delay(CLICK_PAUSE_MS);
 
-      const confirm = await waitForElement(() => {
+      const confirm = await step(() => {
         const current = findPicker();
         if (!current) return null;
         return findConfirmButton(current.dialog, current.dateInput);
-      });
+      }, WAIT_TIMEOUT_MS);
+      if (confirm === stop) return;
       log('Clicking Schedule send confirm', confirm);
       clickElement(confirm);
 
-      await waitForElement(() => !pickerIsOpen());
+      const closed = await step(() => !pickerIsOpen(), WAIT_TIMEOUT_MS);
+      if (closed === stop) return;
       log('Date/time dialog closed');
 
-      await storageClear();
-      clearArmed();
-      log('Cleared pendingReschedule');
-      btn.remove();
-      delete root.dataset.grhCompose;
+      await finishScheduled(btn, root);
     } catch (err) {
       fail('Reschedule failed. Saved time was kept so you can retry.', err);
-      btn.disabled = false;
+      if (btn.isConnected) btn.disabled = false;
     }
   }
 
@@ -664,7 +775,7 @@
     for (const { root, input } of findComposeRoots()) {
       const existing = root.querySelector('[data-grh="reschedule"]');
       if (existing) {
-        if (!existing.disabled) existing.textContent = rescheduleLabel(pending);
+        if (!existing.disabled) applyRescheduleLabel(existing, pending);
         continue;
       }
       if (!shouldAttach(root, input, pending)) continue;
@@ -681,13 +792,13 @@
       btn.type = 'button';
       btn.className = 'grh-reschedule-btn';
       btn.dataset.grh = 'reschedule';
-      btn.textContent = rescheduleLabel(pending);
+      applyRescheduleLabel(btn, pending);
       btn.addEventListener('click', (event) => {
         event.preventDefault();
         event.stopPropagation();
         runReschedule(btn, root);
       });
-      sendBtn.insertAdjacentElement('beforebegin', btn);
+      placeRescheduleButton(btn, root, sendBtn);
       root.dataset.grhCompose = '1';
       log('Injected reschedule button', btn.textContent, 'subject:', normalizeText(input.value) || '(empty)');
     }
