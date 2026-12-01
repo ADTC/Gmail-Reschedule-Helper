@@ -25,6 +25,8 @@
   let armedUntil = 0;
   let armedClaimed = false;
   let scanTimer = null;
+  let domObserver = null;
+  let scanStopped = false;
 
   function log(...args) {
     console.log(LOG, ...args);
@@ -804,17 +806,49 @@
     }
   }
 
+  function contextInvalidated(err) {
+    const message = String((err && err.message) || err || '');
+    if (/extension context invalidated/i.test(message)) return true;
+    try {
+      return !chrome.runtime || !chrome.runtime.id;
+    } catch (checkError) {
+      return true;
+    }
+  }
+
+  /** Drop the observer after a reload so Gmail is not scanned until the tab is refreshed. */
+  function stopScanning(message) {
+    if (scanStopped) return;
+    scanStopped = true;
+    if (scanTimer) {
+      clearTimeout(scanTimer);
+      scanTimer = null;
+    }
+    if (domObserver) domObserver.disconnect();
+    if (message) log(message);
+  }
+
   async function scan() {
+    if (scanStopped) return;
     scanTimer = null;
     try {
+      if (contextInvalidated()) {
+        stopScanning('Extension reloaded. Refresh Gmail to keep using Reschedule Helper.');
+        return;
+      }
       if (isScheduledHash()) injectEditButtons();
       await scanComposes();
     } catch (err) {
-      fail('Scan failed', err);
+      if (contextInvalidated(err)) {
+        stopScanning('Extension reloaded. Refresh Gmail to keep using Reschedule Helper.');
+        return;
+      }
+      log('Scan failed', err);
     }
   }
 
   function scheduleScan() {
+    if (scanStopped) return;
     if (scanTimer) clearTimeout(scanTimer);
     scanTimer = setTimeout(scan, SCAN_DEBOUNCE_MS);
   }
@@ -825,8 +859,8 @@
       return;
     }
     log('Observer started', location.href);
-    const observer = new MutationObserver(() => scheduleScan());
-    observer.observe(document.body, { childList: true, subtree: true });
+    domObserver = new MutationObserver(() => scheduleScan());
+    domObserver.observe(document.body, { childList: true, subtree: true });
     window.addEventListener('hashchange', () => {
       log('Hash changed', location.hash);
       scheduleScan();
